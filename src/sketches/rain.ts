@@ -2,6 +2,7 @@ import {
   atan,
   dot,
   Fn,
+  fwidth,
   hash,
   If,
   instancedArray,
@@ -557,7 +558,21 @@ export default async (config: RainConfig) => {
     vec3(terrainHeight.mul(0.9).mul(terrainBrightness)),
     sampleTrailColor(terrainGrid).mul(0.8),
     wet.mul(0.6),
-  ).add(sampleInk(terrainGrid).mul(0.25))
+  )
+  // drawn strokes: the ink field is a smooth bump, so its half-height contour
+  // is a clean curve; shade inside it with an edge one screen pixel wide so
+  // strokes look like smooth anti-aliased paint instead of a blurry smear
+  const ink = sampleInk(terrainGrid)
+  const inkCoverage = ink
+    .sub(0.5)
+    .div(fwidth(ink).max(1e-4))
+    .add(0.5)
+    .clamp(0, 1)
+  terrainMaterial.colorNode = mix(
+    terrainMaterial.colorNode,
+    vec3(0.6),
+    inkCoverage.mul(0.7),
+  )
   const terrain = new Mesh(new PlaneGeometry(width, height), terrainMaterial)
   terrain.renderOrder = -1
   scene.add(terrain)
@@ -595,7 +610,31 @@ export default async (config: RainConfig) => {
   // drawing: pointer drags queue segments (in grid cell indices) that are
   // painted into the ink buffer at the start of the next frame
   const segments: [number, number, number, number][] = []
-  const strokes = new Map<number, { x: number; y: number }>()
+  type Point = { x: number; y: number }
+  // per pointer: the last raw point and the midpoint the curve has reached
+  const strokes = new Map<number, { last: Point; mid: Point }>()
+  // smooth the raw pointer points into a curve: from the previous midpoint to
+  // the next one, bending through the raw point between them, so fast
+  // strokes come out as round curves instead of straight chords with corners
+  const curveTo = (from: Point, control: Point, to: Point) => {
+    const span =
+      Math.hypot(control.x - from.x, control.y - from.y) +
+      Math.hypot(to.x - control.x, to.y - control.y)
+    const pieces = Math.min(Math.max(Math.ceil(span / 4), 1), 16)
+    let previous = from
+    for (let i = 1; i <= pieces; i += 1) {
+      const t = i / pieces
+      const a = (1 - t) * (1 - t)
+      const b = 2 * (1 - t) * t
+      const c = t * t
+      const point = {
+        x: a * from.x + b * control.x + c * to.x,
+        y: a * from.y + b * control.y + c * to.y,
+      }
+      segments.push([previous.x, previous.y, point.x, point.y])
+      previous = point
+    }
+  }
   const toGrid = (e: PointerEvent) => {
     const rect = canvas.getBoundingClientRect()
     return {
@@ -607,22 +646,29 @@ export default async (config: RainConfig) => {
     if (e.button !== 0) return
     canvas.setPointerCapture(e.pointerId)
     const p = toGrid(e)
-    strokes.set(e.pointerId, p)
+    strokes.set(e.pointerId, { last: p, mid: p })
     segments.push([p.x, p.y, p.x, p.y])
   }
   const onPointerMove = (e: PointerEvent) => {
-    let previous = strokes.get(e.pointerId)
-    if (!previous) return
-    // coalesced events keep fast strokes curved instead of a few long chords
+    const stroke = strokes.get(e.pointerId)
+    if (!stroke) return
+    // coalesced events give every sample the pointer took since the last event
     const events = e.getCoalescedEvents?.() ?? []
     for (const event of events.length > 0 ? events : [e]) {
       const p = toGrid(event)
-      segments.push([previous.x, previous.y, p.x, p.y])
-      previous = p
+      if (Math.hypot(p.x - stroke.last.x, p.y - stroke.last.y) < 1) continue
+      const mid = { x: (stroke.last.x + p.x) / 2, y: (stroke.last.y + p.y) / 2 }
+      curveTo(stroke.mid, stroke.last, mid)
+      stroke.mid = mid
+      stroke.last = p
     }
-    strokes.set(e.pointerId, previous)
   }
   const onPointerUp = (e: PointerEvent) => {
+    const stroke = strokes.get(e.pointerId)
+    // finish the curve at the last point the pointer reached
+    if (stroke) {
+      segments.push([stroke.mid.x, stroke.mid.y, stroke.last.x, stroke.last.y])
+    }
     strokes.delete(e.pointerId)
   }
   canvas.addEventListener('pointerdown', onPointerDown)
@@ -631,7 +677,9 @@ export default async (config: RainConfig) => {
   canvas.addEventListener('pointercancel', onPointerUp)
 
   const paintSegment = (x0: number, y0: number, x1: number, y1: number) => {
-    const radius = Math.max(config.brushSize / 2 / CELL, 0.5)
+    // the bump reaches half height at half its radius, where the stroke is
+    // drawn, so a radius of the full brush size draws a brushSize-wide line
+    const radius = Math.max(config.brushSize / CELL, 1)
     const margin = Math.ceil(radius) + 1
     const maxLength = Math.max(BRUSH_TILE - 2 * margin, 1)
     const pieces = Math.max(
