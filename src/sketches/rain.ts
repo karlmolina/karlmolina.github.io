@@ -55,6 +55,10 @@ export interface RainConfig {
   terrain: number
   // how fast the noise moves through its third axis, 0 = static
   drift: number
+  // slowly flip the terrain upside down and back, so hills become valleys
+  breathe: boolean
+  // seconds for one full breath (normal -> inverted -> normal)
+  breathPeriod: number
   // base hue of the drops in degrees
   hue: number
   // how much the hue changes with travel direction, 0 = one color, 1 = full rainbow
@@ -78,6 +82,8 @@ export const defaultRainConfig = (): RainConfig => ({
   trail: 2,
   terrain: 0,
   drift: 0.1,
+  breathe: false,
+  breathPeriod: 30,
   hue: 200,
   hueSpread: 1,
   noiseScale: 220,
@@ -159,6 +165,21 @@ export const rainControls: Control<RainConfig>[] = [
     max: 1,
     step: 0.01,
     help: 'How fast the terrain morphs over time. 0 keeps it still.',
+  },
+  {
+    type: 'checkbox',
+    key: 'breathe',
+    label: 'breathe',
+    help: 'Slowly turns the terrain inside out and back again, so hills sink into valleys and valleys rise into hills.',
+  },
+  {
+    type: 'range',
+    key: 'breathPeriod',
+    label: 'breath length',
+    min: 4,
+    max: 120,
+    step: 1,
+    help: 'Seconds for one full breath, from normal to inverted and back.',
   },
   {
     type: 'range',
@@ -269,6 +290,8 @@ export default async (config: RainConfig) => {
 
   // third noise axis, advanced every frame so the terrain slowly morphs
   const noiseTime = uniform(0)
+  // how far the terrain is flipped, 0 = normal, 1 = inverted
+  const inversion = uniform(0)
 
   // fractal perlin noise in 0-1 at a position in pixels from the bottom left
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -291,7 +314,8 @@ export default async (config: RainConfig) => {
       amplitude *= 0.5
       frequency *= 2
     }
-    return sum.div(total).mul(0.5).add(0.5)
+    const h = sum.div(total).mul(0.5).add(0.5)
+    return mix(h, h.oneMinus(), inversion)
   }
 
   // 0. fill the height buffer (only used to draw the terrain)
@@ -503,6 +527,9 @@ export default async (config: RainConfig) => {
   renderer.compute(initHeights)
 
   let last = performance.now()
+  // phase of the breath in 0-1, kept when breathing is switched off so it
+  // eases back to normal instead of snapping
+  let breathPhase = 0
   renderer.setAnimationLoop(() => {
     const now = performance.now()
     const delta = Math.min((now - last) / 1000, 0.05) * config.speed
@@ -522,8 +549,24 @@ export default async (config: RainConfig) => {
       config.trail > 0 ? Math.exp(-(delta * 4) / config.trail) : 0
     terrainBrightness.value = config.terrain
     noiseTime.value += delta * config.drift
+    if (config.breathe) {
+      breathPhase = (breathPhase + delta / config.breathPeriod) % 1
+    } else if (breathPhase > 0) {
+      // ease back to normal along the shorter way round
+      const step = delta / Math.min(config.breathPeriod, 4)
+      breathPhase =
+        breathPhase < 0.5
+          ? Math.max(breathPhase - step, 0)
+          : breathPhase + step >= 1
+            ? 0
+            : breathPhase + step
+    }
+    const previousInversion = inversion.value
+    // cosine ease: lingers at normal and inverted, moves fastest in between
+    inversion.value = 0.5 - 0.5 * Math.cos(breathPhase * Math.PI * 2)
     // the height buffer is only for display, so skip it while terrain is hidden
-    if (config.terrain > 0 && config.drift > 0) renderer.compute(initHeights)
+    const changing = config.drift > 0 || inversion.value !== previousInversion
+    if (config.terrain > 0 && changing) renderer.compute(initHeights)
     renderer.compute(update)
     renderer.compute(fade)
     renderer.render(scene, camera)
