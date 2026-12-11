@@ -1,5 +1,6 @@
 import {
   atan,
+  cos,
   dot,
   Fn,
   hash,
@@ -55,6 +56,12 @@ export interface RainConfig {
   terrain: number
   // how fast the noise moves through its third axis, 0 = static
   drift: number
+  // roll waves across the terrain that flip hills into valleys and back
+  breathe: boolean
+  // seconds for one wave to pass a point (normal -> inverted -> normal)
+  breathPeriod: number
+  // distance in pixels between wave crests
+  waveSize: number
   // base hue of the drops in degrees
   hue: number
   // how much the hue changes with travel direction, 0 = one color, 1 = full rainbow
@@ -78,6 +85,9 @@ export const defaultRainConfig = (): RainConfig => ({
   trail: 2,
   terrain: 0,
   drift: 0.1,
+  breathe: false,
+  breathPeriod: 20,
+  waveSize: 900,
   hue: 200,
   hueSpread: 1,
   noiseScale: 220,
@@ -159,6 +169,30 @@ export const rainControls: Control<RainConfig>[] = [
     max: 1,
     step: 0.01,
     help: 'How fast the terrain morphs over time. 0 keeps it still.',
+  },
+  {
+    type: 'checkbox',
+    key: 'breathe',
+    label: 'breathe',
+    help: 'Rolls slow waves across the terrain like ocean swells. Where a wave passes, hills sink into valleys and valleys rise into hills.',
+  },
+  {
+    type: 'range',
+    key: 'breathPeriod',
+    label: 'breath length',
+    min: 4,
+    max: 120,
+    step: 1,
+    help: 'Seconds for one wave to pass, from normal to inverted and back.',
+  },
+  {
+    type: 'range',
+    key: 'waveSize',
+    label: 'wave size',
+    min: 200,
+    max: 4000,
+    step: 50,
+    help: 'Distance in pixels between wave crests. Large values flip the whole screen almost at once.',
   },
   {
     type: 'range',
@@ -269,6 +303,13 @@ export default async (config: RainConfig) => {
 
   // third noise axis, advanced every frame so the terrain slowly morphs
   const noiseTime = uniform(0)
+  // waves of inversion rolling across the screen: position of the wave in
+  // turns, its length in pixels, and how strongly it flips the terrain (0-1)
+  const wavePhase = uniform(0)
+  const waveSize = uniform(1)
+  const waveStrength = uniform(0)
+  // direction the waves travel, a little off horizontal
+  const waveDir = vec2(0.94, 0.34)
 
   // fractal perlin noise in 0-1 at a position in pixels from the bottom left
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -291,7 +332,17 @@ export default async (config: RainConfig) => {
       amplitude *= 0.5
       frequency *= 2
     }
-    return sum.div(total).mul(0.5).add(0.5)
+    const h = sum.div(total).mul(0.5).add(0.5)
+    // 0 = normal, 1 = inverted, eased with a cosine so each point lingers at
+    // both ends; neighbours are at different points in the wave, so the ground
+    // is never flat everywhere at once and the drops keep flowing
+    const inversion = cos(
+      wavePhase.sub(dot(pixels, waveDir).div(waveSize)).mul(2 * Math.PI),
+    )
+      .mul(-0.5)
+      .add(0.5)
+      .mul(waveStrength)
+    return mix(h, h.oneMinus(), inversion)
   }
 
   // 0. fill the height buffer (only used to draw the terrain)
@@ -360,10 +411,12 @@ export default async (config: RainConfig) => {
   const hueSpread = uniform(1)
 
   // 1. roll downhill on the height buffer; respawn when done
-  // color by travel direction, same rule as electric birds
+  // color by travel direction, like electric birds but opposite directions match
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const directionColor = (v: any) => {
-    const turns = atan(v.y, v.x).div(2 * Math.PI)
+    // angle doubled so opposite directions share a color: a drop sloshing
+    // back and forth keeps its hue instead of flashing
+    const turns = atan(v.y, v.x).div(Math.PI)
     const h = hueBase.add(turns.mul(hueSpread))
     // hue to rgb at full saturation, then softened toward white
     const rgb = h
@@ -522,8 +575,19 @@ export default async (config: RainConfig) => {
       config.trail > 0 ? Math.exp(-(delta * 4) / config.trail) : 0
     terrainBrightness.value = config.terrain
     noiseTime.value += delta * config.drift
+    // fade the waves in and out over a couple of seconds instead of snapping
+    const previousStrength = waveStrength.value
+    waveStrength.value = config.breathe
+      ? Math.min(previousStrength + delta / 2, 1)
+      : Math.max(previousStrength - delta / 2, 0)
+    if (waveStrength.value > 0) {
+      wavePhase.value = (wavePhase.value + delta / config.breathPeriod) % 1
+    }
+    waveSize.value = config.waveSize
     // the height buffer is only for display, so skip it while terrain is hidden
-    if (config.terrain > 0 && config.drift > 0) renderer.compute(initHeights)
+    const changing =
+      config.drift > 0 || waveStrength.value > 0 || previousStrength > 0
+    if (config.terrain > 0 && changing) renderer.compute(initHeights)
     renderer.compute(update)
     renderer.compute(fade)
     renderer.render(scene, camera)
