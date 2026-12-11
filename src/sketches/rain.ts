@@ -42,6 +42,11 @@ const TRAIL_RADIUS = 1.5
 const SLOPE_STEP = 2
 // side in cells of the square of the ink buffer each brush stroke repaints
 const BRUSH_TILE = 128
+// seconds paint takes to soak in after the brush passes over it
+const PAINT_FADE_IN = 0.8
+// steepest slope (height per pixel, times the noise scale) a drop feels, so
+// painted edges tilt drops gently instead of flinging them around
+const MAX_SLOPE = 2.5
 
 export interface RainConfig {
   dots: number
@@ -296,6 +301,8 @@ export default async (config: RainConfig) => {
   // paint on the height map: how much of each cell is painted over (0-1)
   // and the height painted there
   const inkBuffer = instancedArray(cols * rows, 'float')
+  // how much the brush has asked for; ink eases toward it so paint soaks in
+  const inkTargetBuffer = instancedArray(cols * rows, 'float')
   const inkShadeBuffer = instancedArray(cols * rows, 'float')
 
   const half = vec2(width / 2, height / 2)
@@ -398,6 +405,8 @@ export default async (config: RainConfig) => {
   const hueSpread = uniform(1)
   // fraction of the paint kept each frame
   const inkKeep = uniform(1)
+  // fraction of the way ink moves toward its target each frame
+  const inkSoak = uniform(0)
 
   // 1. roll downhill on the height buffer; respawn when done
   // color by travel direction, same rule as electric birds
@@ -447,7 +456,11 @@ export default async (config: RainConfig) => {
       const dx = heightAt(SLOPE_STEP, 0).sub(heightAt(-SLOPE_STEP, 0))
       const dy = heightAt(0, SLOPE_STEP).sub(heightAt(0, -SLOPE_STEP))
       // roll toward lower ground
-      const slope = vec2(dx, dy).div(2 * SLOPE_STEP)
+      const rawSlope = vec2(dx, dy).div(2 * SLOPE_STEP)
+      const maxSlope = MAX_SLOPE / config.noiseScale
+      const slope = rawSlope.mul(
+        length(rawSlope).max(maxSlope).reciprocal().mul(maxSlope),
+      )
       vel.addAssign(slope.mul(gravity.negate()).mul(dt))
       vel.assign(vel.mul(damping))
       pos.addAssign(vel.mul(dt))
@@ -496,13 +509,14 @@ export default async (config: RainConfig) => {
   const fade = Fn(() => {
     const t = trailBuffer.element(instanceIndex)
     t.assign(t.mul(trailDecay))
+    const target = inkTargetBuffer.element(instanceIndex)
+    target.assign(target.mul(inkKeep))
     const ink = inkBuffer.element(instanceIndex)
-    ink.assign(ink.mul(inkKeep))
+    ink.assign(mix(ink, target, inkSoak))
   })().compute(cols * rows)
 
-  // 3. paint one brush segment into the ink buffer; only the BRUSH_TILE
-  // square at tileOrigin is visited, so long drags are split into pieces
-  // that fit (see paintSegment)
+  // 3. paint one brush segment into the ink target; each dispatch visits the
+  // BRUSH_TILE square at tileOrigin (see paintSegment)
   const segmentStart = uniform(vec2(0, 0))
   const segmentEnd = uniform(vec2(0, 0))
   const tileOrigin = uniform(vec2(0, 0))
@@ -530,16 +544,17 @@ export default async (config: RainConfig) => {
       // nothing at its edge so painted shapes blend into the noise
       const weight = smoothstep(brushRadius, 0, length(cell.sub(nearest)))
       const index = cell.y.mul(cols).add(cell.x).toUint()
-      const ink = inkBuffer.element(index)
+      const target = inkTargetBuffer.element(index)
       const shade = inkShadeBuffer.element(index)
       // keep the strongest coverage, so going over the same spot again in
       // one stroke doesn't harden the soft edge, and pull the painted shade
-      // toward the brush's in proportion to how much this dab covers
-      const covered = ink.max(weight)
+      // toward the brush's in proportion to how much this dab covers; the
+      // visible ink then eases toward this target in the fade pass
+      const covered = target.max(weight)
       shade.assign(
         mix(shade, brushShade, weight.div(covered.max(1e-4)).clamp(0, 1)),
       )
-      ink.assign(covered)
+      target.assign(covered)
     })
   })().compute(BRUSH_TILE * BRUSH_TILE)
 
@@ -667,28 +682,24 @@ export default async (config: RainConfig) => {
   canvas.addEventListener('pointerup', onPointerUp)
   canvas.addEventListener('pointercancel', onPointerUp)
 
+  // the brush can be wider than one tile, so cover the segment's bounding
+  // box (plus the brush radius) with as many tiles as it takes
   const paintSegment = (x0: number, y0: number, x1: number, y1: number) => {
     const radius = Math.max(config.brushSize / 2 / CELL, 1)
     const margin = Math.ceil(radius) + 1
-    const maxLength = Math.max(BRUSH_TILE - 2 * margin, 1)
-    const pieces = Math.max(
-      1,
-      Math.ceil(Math.max(Math.abs(x1 - x0), Math.abs(y1 - y0)) / maxLength),
-    )
     brushRadius.value = radius
     brushShade.value = config.brushShade
-    for (let i = 0; i < pieces; i += 1) {
-      const ax = x0 + ((x1 - x0) * i) / pieces
-      const ay = y0 + ((y1 - y0) * i) / pieces
-      const bx = x0 + ((x1 - x0) * (i + 1)) / pieces
-      const by = y0 + ((y1 - y0) * (i + 1)) / pieces
-      segmentStart.value.set(ax, ay)
-      segmentEnd.value.set(bx, by)
-      tileOrigin.value.set(
-        Math.floor(Math.min(ax, bx)) - margin,
-        Math.floor(Math.min(ay, by)) - margin,
-      )
-      renderer.compute(paint)
+    segmentStart.value.set(x0, y0)
+    segmentEnd.value.set(x1, y1)
+    const left = Math.max(Math.floor(Math.min(x0, x1)) - margin, 0)
+    const bottom = Math.max(Math.floor(Math.min(y0, y1)) - margin, 0)
+    const right = Math.min(Math.ceil(Math.max(x0, x1)) + margin, cols - 1)
+    const top = Math.min(Math.ceil(Math.max(y0, y1)) + margin, rows - 1)
+    for (let ty = bottom; ty <= top; ty += BRUSH_TILE) {
+      for (let tx = left; tx <= right; tx += BRUSH_TILE) {
+        tileOrigin.value.set(tx, ty)
+        renderer.compute(paint)
+      }
     }
   }
 
@@ -714,6 +725,7 @@ export default async (config: RainConfig) => {
     // paint fades as the noise underneath drifts, so it lasts about as long
     // as the terrain takes to change shape; with no drift it stays
     inkKeep.value = Math.exp(-delta * config.drift)
+    inkSoak.value = 1 - Math.exp(-delta / PAINT_FADE_IN)
     for (const [x0, y0, x1, y1] of segments) paintSegment(x0, y0, x1, y1)
     segments.length = 0
     noiseTime.value += delta * config.drift
