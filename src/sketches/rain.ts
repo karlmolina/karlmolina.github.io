@@ -40,6 +40,13 @@ const CELL = 1
 const TRAIL_RADIUS = 1.5
 // distance in pixels between the two samples used to measure the slope
 const SLOPE_STEP = 2
+// side in cells of the square of the ink buffer each brush stroke repaints
+const BRUSH_TILE = 128
+// seconds paint takes to soak in after the brush passes over it
+const PAINT_FADE_IN = 0.8
+// steepest slope (height per pixel, times the noise scale) a drop feels, so
+// painted edges tilt drops gently instead of flinging them around
+const MAX_SLOPE = 2.5
 
 export interface RainConfig {
   dots: number
@@ -67,6 +74,10 @@ export interface RainConfig {
   speed: number
   // opacity of the drops, 0-1
   opacity: number
+  // width in pixels of the soft brush that paints on the height map
+  brushSize: number
+  // height the brush paints, 0 = lowest (black) to 1 = highest (white)
+  brushShade: number
 }
 
 export const defaultRainConfig = (): RainConfig => ({
@@ -85,6 +96,8 @@ export const defaultRainConfig = (): RainConfig => ({
   seed: 1,
   speed: 1,
   opacity: 1,
+  brushSize: 40,
+  brushShade: 1,
 })
 
 export const rainControls: Control<RainConfig>[] = [
@@ -226,6 +239,24 @@ export const rainControls: Control<RainConfig>[] = [
     step: 0.05,
     help: 'How see-through the drops are. Low values let overlapping drops build up brightness.',
   },
+  {
+    type: 'range',
+    key: 'brushSize',
+    label: 'brush size',
+    min: 4,
+    max: 200,
+    step: 1,
+    help: 'Width in pixels of the soft brush you paint the height map with by dragging on the rain.',
+  },
+  {
+    type: 'range',
+    key: 'brushShade',
+    label: 'brush shade',
+    min: 0,
+    max: 1,
+    step: 0.05,
+    help: 'Height the brush paints. 1 paints white high ground the drops roll away from, 0 paints black low ground they gather in. Paint fades back into the noise while drift is above 0.',
+  },
 ]
 
 export default async (config: RainConfig) => {
@@ -241,7 +272,11 @@ export default async (config: RainConfig) => {
   renderer.setPixelRatio(window.devicePixelRatio)
   renderer.setSize(width, height)
   renderer.setClearColor(0x000000)
-  parent.appendChild(renderer.domElement)
+  const canvas = renderer.domElement
+  canvas.style.display = 'block'
+  // let pointer drags draw instead of scrolling or zooming the page
+  canvas.style.touchAction = 'none'
+  parent.appendChild(canvas)
   await renderer.init()
 
   const camera = new OrthographicCamera(
@@ -263,6 +298,12 @@ export default async (config: RainConfig) => {
   const trailBuffer = instancedArray(cols * rows, 'float')
   // color of the drop that last wet each cell
   const trailColorBuffer = instancedArray(cols * rows, 'vec3')
+  // paint on the height map: how much of each cell is painted over (0-1)
+  // and the height painted there
+  const inkBuffer = instancedArray(cols * rows, 'float')
+  // how much the brush has asked for; ink eases toward it so paint soaks in
+  const inkTargetBuffer = instancedArray(cols * rows, 'float')
+  const inkShadeBuffer = instancedArray(cols * rows, 'float')
 
   const half = vec2(width / 2, height / 2)
   const gridMax = vec2(cols - 1, rows - 1)
@@ -325,6 +366,10 @@ export default async (config: RainConfig) => {
   const sampleTrail: any = bilinear(trailBuffer)
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const sampleTrailColor: any = bilinear(trailColorBuffer as any)
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const sampleInk: any = bilinear(inkBuffer)
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const sampleInkShade: any = bilinear(inkShadeBuffer)
 
   // drops: position and velocity in pixels from the screen center, plus
   // the seconds each one has left before it respawns
@@ -358,6 +403,10 @@ export default async (config: RainConfig) => {
   // hue in turns (0-1) and how far direction moves it
   const hueBase = uniform(0)
   const hueSpread = uniform(1)
+  // fraction of the paint kept each frame
+  const inkKeep = uniform(1)
+  // fraction of the way ink moves toward its target each frame
+  const inkSoak = uniform(0)
 
   // 1. roll downhill on the height buffer; respawn when done
   // color by travel direction, same rule as electric birds
@@ -396,16 +445,22 @@ export default async (config: RainConfig) => {
       // cell centers; toVar keeps the value from before pos is updated
       const start = pos.add(half).div(CELL).sub(0.5).toVar()
       // slope in height per pixel, taken straight from the noise function
-      // (not the grid) so it is smooth and paths don't follow cell edges
+      // (not the grid) so it is smooth and paths don't follow cell edges,
+      // with the paint blended over it the same way the terrain shows it
       const here = pos.add(half)
-      const dx = noiseHeight(here.add(vec2(SLOPE_STEP, 0))).sub(
-        noiseHeight(here.sub(vec2(SLOPE_STEP, 0))),
-      )
-      const dy = noiseHeight(here.add(vec2(0, SLOPE_STEP))).sub(
-        noiseHeight(here.sub(vec2(0, SLOPE_STEP))),
-      )
+      const heightAt = (x: number, y: number) => {
+        const p = here.add(vec2(x, y))
+        const grid = p.div(CELL)
+        return mix(noiseHeight(p), sampleInkShade(grid), sampleInk(grid))
+      }
+      const dx = heightAt(SLOPE_STEP, 0).sub(heightAt(-SLOPE_STEP, 0))
+      const dy = heightAt(0, SLOPE_STEP).sub(heightAt(0, -SLOPE_STEP))
       // roll toward lower ground
-      const slope = vec2(dx, dy).div(2 * SLOPE_STEP)
+      const rawSlope = vec2(dx, dy).div(2 * SLOPE_STEP)
+      const maxSlope = MAX_SLOPE / config.noiseScale
+      const slope = rawSlope.mul(
+        length(rawSlope).max(maxSlope).reciprocal().mul(maxSlope),
+      )
       vel.addAssign(slope.mul(gravity.negate()).mul(dt))
       vel.assign(vel.mul(damping))
       pos.addAssign(vel.mul(dt))
@@ -450,21 +505,74 @@ export default async (config: RainConfig) => {
     })
   })().compute(MAX_COUNT)
 
-  // 2. fade the trails
+  // 2. fade the trails, and the paint back into the noise
   const fade = Fn(() => {
     const t = trailBuffer.element(instanceIndex)
     t.assign(t.mul(trailDecay))
+    const target = inkTargetBuffer.element(instanceIndex)
+    target.assign(target.mul(inkKeep))
+    const ink = inkBuffer.element(instanceIndex)
+    ink.assign(mix(ink, target, inkSoak))
   })().compute(cols * rows)
+
+  // 3. paint one brush segment into the ink target; each dispatch visits the
+  // BRUSH_TILE square at tileOrigin (see paintSegment)
+  const segmentStart = uniform(vec2(0, 0))
+  const segmentEnd = uniform(vec2(0, 0))
+  const tileOrigin = uniform(vec2(0, 0))
+  const brushRadius = uniform(8)
+  const brushShade = uniform(1)
+  const paint = Fn(() => {
+    const cell = tileOrigin.add(
+      vec2(
+        instanceIndex.mod(uint(BRUSH_TILE)).toFloat(),
+        instanceIndex.div(uint(BRUSH_TILE)).toFloat(),
+      ),
+    )
+    const inside = cell.x
+      .greaterThanEqual(0)
+      .and(cell.y.greaterThanEqual(0))
+      .and(cell.x.lessThanEqual(cols - 1))
+      .and(cell.y.lessThanEqual(rows - 1))
+    If(inside, () => {
+      const path = segmentEnd.sub(segmentStart)
+      const along = dot(cell.sub(segmentStart), path)
+        .div(dot(path, path).max(1e-6))
+        .clamp(0, 1)
+      const nearest = segmentStart.add(path.mul(along))
+      // soft round brush: full strength in the middle, fading smoothly to
+      // nothing at its edge so painted shapes blend into the noise
+      const weight = smoothstep(brushRadius, 0, length(cell.sub(nearest)))
+      const index = cell.y.mul(cols).add(cell.x).toUint()
+      const target = inkTargetBuffer.element(index)
+      const shade = inkShadeBuffer.element(index)
+      // keep the strongest coverage, so going over the same spot again in
+      // one stroke doesn't harden the soft edge, and pull the painted shade
+      // toward the brush's in proportion to how much this dab covers; the
+      // visible ink then eases toward this target in the fade pass
+      const covered = target.max(weight)
+      shade.assign(
+        mix(shade, brushShade, weight.div(covered.max(1e-4)).clamp(0, 1)),
+      )
+      target.assign(covered)
+    })
+  })().compute(BRUSH_TILE * BRUSH_TILE)
 
   // terrain: height map in grays with the wet trails tinted by the drop that made them
   const terrainBrightness = uniform(1)
   const terrainMaterial = new MeshBasicNodeMaterial()
   terrainMaterial.depthWrite = false
   const terrainGrid = uv().mul(vec2(cols, rows))
-  const terrainHeight = sampleHeight(terrainGrid)
   const wet = sampleTrail(terrainGrid)
+  // paint is blended over the noise, so like the noise it only shows when
+  // the terrain is turned up
+  const terrainShade = mix(
+    sampleHeight(terrainGrid),
+    sampleInkShade(terrainGrid),
+    sampleInk(terrainGrid),
+  ).mul(terrainBrightness)
   terrainMaterial.colorNode = mix(
-    vec3(terrainHeight.mul(0.9).mul(terrainBrightness)),
+    vec3(terrainShade.mul(0.9)),
     sampleTrailColor(terrainGrid).mul(0.8),
     wet.mul(0.6),
   )
@@ -502,6 +610,99 @@ export default async (config: RainConfig) => {
 
   renderer.compute(initHeights)
 
+  // drawing: pointer drags queue segments (in grid cell indices) that are
+  // painted into the ink buffer at the start of the next frame
+  const segments: [number, number, number, number][] = []
+  interface Point {
+    x: number
+    y: number
+  }
+  // per pointer: the last raw point and the midpoint the curve has reached
+  const strokes = new Map<number, { last: Point; mid: Point }>()
+  // smooth the raw pointer points into a curve: from the previous midpoint to
+  // the next one, bending through the raw point between them, so fast
+  // strokes come out as round curves instead of straight chords with corners
+  const curveTo = (from: Point, control: Point, to: Point) => {
+    const span =
+      Math.hypot(control.x - from.x, control.y - from.y) +
+      Math.hypot(to.x - control.x, to.y - control.y)
+    const pieces = Math.min(Math.max(Math.ceil(span / 4), 1), 16)
+    let previous = from
+    for (let i = 1; i <= pieces; i += 1) {
+      const t = i / pieces
+      const a = (1 - t) * (1 - t)
+      const b = 2 * (1 - t) * t
+      const c = t * t
+      const point = {
+        x: a * from.x + b * control.x + c * to.x,
+        y: a * from.y + b * control.y + c * to.y,
+      }
+      segments.push([previous.x, previous.y, point.x, point.y])
+      previous = point
+    }
+  }
+  const toGrid = (e: PointerEvent) => {
+    const rect = canvas.getBoundingClientRect()
+    return {
+      x: (e.clientX - rect.left) / CELL - 0.5,
+      y: (height - (e.clientY - rect.top)) / CELL - 0.5,
+    }
+  }
+  const onPointerDown = (e: PointerEvent) => {
+    if (e.button !== 0) return
+    canvas.setPointerCapture(e.pointerId)
+    const p = toGrid(e)
+    strokes.set(e.pointerId, { last: p, mid: p })
+    segments.push([p.x, p.y, p.x, p.y])
+  }
+  const onPointerMove = (e: PointerEvent) => {
+    const stroke = strokes.get(e.pointerId)
+    if (!stroke) return
+    // coalesced events give every sample the pointer took since the last event
+    const events = e.getCoalescedEvents?.() ?? []
+    for (const event of events.length > 0 ? events : [e]) {
+      const p = toGrid(event)
+      if (Math.hypot(p.x - stroke.last.x, p.y - stroke.last.y) < 1) continue
+      const mid = { x: (stroke.last.x + p.x) / 2, y: (stroke.last.y + p.y) / 2 }
+      curveTo(stroke.mid, stroke.last, mid)
+      stroke.mid = mid
+      stroke.last = p
+    }
+  }
+  const onPointerUp = (e: PointerEvent) => {
+    const stroke = strokes.get(e.pointerId)
+    // finish the curve at the last point the pointer reached
+    if (stroke) {
+      segments.push([stroke.mid.x, stroke.mid.y, stroke.last.x, stroke.last.y])
+    }
+    strokes.delete(e.pointerId)
+  }
+  canvas.addEventListener('pointerdown', onPointerDown)
+  canvas.addEventListener('pointermove', onPointerMove)
+  canvas.addEventListener('pointerup', onPointerUp)
+  canvas.addEventListener('pointercancel', onPointerUp)
+
+  // the brush can be wider than one tile, so cover the segment's bounding
+  // box (plus the brush radius) with as many tiles as it takes
+  const paintSegment = (x0: number, y0: number, x1: number, y1: number) => {
+    const radius = Math.max(config.brushSize / 2 / CELL, 1)
+    const margin = Math.ceil(radius) + 1
+    brushRadius.value = radius
+    brushShade.value = config.brushShade
+    segmentStart.value.set(x0, y0)
+    segmentEnd.value.set(x1, y1)
+    const left = Math.max(Math.floor(Math.min(x0, x1)) - margin, 0)
+    const bottom = Math.max(Math.floor(Math.min(y0, y1)) - margin, 0)
+    const right = Math.min(Math.ceil(Math.max(x0, x1)) + margin, cols - 1)
+    const top = Math.min(Math.ceil(Math.max(y0, y1)) + margin, rows - 1)
+    for (let ty = bottom; ty <= top; ty += BRUSH_TILE) {
+      for (let tx = left; tx <= right; tx += BRUSH_TILE) {
+        tileOrigin.value.set(tx, ty)
+        renderer.compute(paint)
+      }
+    }
+  }
+
   let last = performance.now()
   renderer.setAnimationLoop(() => {
     const now = performance.now()
@@ -521,6 +722,12 @@ export default async (config: RainConfig) => {
     trailDecay.value =
       config.trail > 0 ? Math.exp(-(delta * 4) / config.trail) : 0
     terrainBrightness.value = config.terrain
+    // paint fades as the noise underneath drifts, so it lasts about as long
+    // as the terrain takes to change shape; with no drift it stays
+    inkKeep.value = Math.exp(-delta * config.drift)
+    inkSoak.value = 1 - Math.exp(-delta / PAINT_FADE_IN)
+    for (const [x0, y0, x1, y1] of segments) paintSegment(x0, y0, x1, y1)
+    segments.length = 0
     noiseTime.value += delta * config.drift
     // the height buffer is only for display, so skip it while terrain is hidden
     if (config.terrain > 0 && config.drift > 0) renderer.compute(initHeights)
@@ -532,6 +739,10 @@ export default async (config: RainConfig) => {
   return {
     destroy: () => {
       renderer.setAnimationLoop(null)
+      canvas.removeEventListener('pointerdown', onPointerDown)
+      canvas.removeEventListener('pointermove', onPointerMove)
+      canvas.removeEventListener('pointerup', onPointerUp)
+      canvas.removeEventListener('pointercancel', onPointerUp)
       renderer.dispose()
       renderer.domElement.remove()
     },
